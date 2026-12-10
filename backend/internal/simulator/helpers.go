@@ -2,6 +2,7 @@ package simulator
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 
 	"github.com/seanlee0923/ocpp/protocol"
@@ -37,4 +38,14 @@ func parseMeterValue(value string) float64 {
 		return 0
 	}
 	return parsed
+}
+
+// dataValue converts operator-typed DataTransfer data for OCPP 2.x, where the
+// field takes any JSON value: valid JSON is sent as it is, anything else as a
+// string.
+func dataValue(data string) any {
+	if json.Valid([]byte(data)) {
+		return json.RawMessage(data)
+	}
+	return data
 }

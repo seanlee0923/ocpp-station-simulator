@@ -159,7 +159,7 @@ func (sim *v21Simulator) handleDataTransfer(_ context.Context, req v21.DataTrans
 	}
 	confirmation := v21.DataTransferConfirmation{Status: v21.DataTransferConfirmationDataTransferStatusEnum(response.status)}
 	if response.data != "" {
-		confirmation.Data = json.RawMessage(response.data)
+		confirmation.Data = dataValue(response.data)
 	}
 	return confirmation, nil
 }
@@ -373,7 +373,7 @@ func (sim *v21Simulator) SendDataTransfer(ctx context.Context, vendorID, message
 		request.MessageID = &messageID
 	}
 	if data != "" {
-		request.Data = json.RawMessage(data)
+		request.Data = dataValue(data)
 	}
 	confirmation, err := callAndEmit[v21.DataTransferRequest, v21.DataTransferConfirmation](ctx, &sim.eventBus, sim.st(), "DataTransfer", request)
 	if err != nil {
