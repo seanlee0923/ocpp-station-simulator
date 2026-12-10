@@ -3,7 +3,6 @@ package simulator
 import (
 	"context"
 	"encoding/json"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,31 +26,27 @@ type v201Simulator struct {
 	lastFirmwareRequestID atomic.Int64
 	lastLogRequestID      atomic.Int64
 
-	// mu protects cfg and runCtx — see v16Simulator's identical fields for
-	// why (credential rotation via rebuilding station.Station).
-	mu         sync.Mutex
-	cfg        StationConfig
-	runCtx     context.Context
-	stationPtr atomic.Pointer[station.Station]
+	// cfg is as the station was created; the password and ping interval can
+	// change afterwards, which client tracks itself.
+	cfg    StationConfig
+	client *station.Station
 }
 
 func newV201Simulator(cfg StationConfig) (Simulator, error) {
 	sim := &v201Simulator{eventBus: newEventBus(), dataTransferMatcher: newDataTransferMatcher(), configStore: newConfigStore(), cfg: cfg}
 	sim.lastFirmwareRequestID.Store(-1)
 	sim.lastLogRequestID.Store(-1)
-	st, err := sim.buildStation()
+	client, err := sim.buildStation()
 	if err != nil {
 		return nil, err
 	}
-	sim.stationPtr.Store(st)
+	sim.client = client
 	return sim, nil
 }
 
-// buildStation mirrors v16Simulator.buildStation — see its doc comment.
+// buildStation mirrors v16Simulator.buildStation.
 func (sim *v201Simulator) buildStation() (*station.Station, error) {
-	sim.mu.Lock()
 	cfg := sim.cfg
-	sim.mu.Unlock()
 
 	pingInterval, pongTimeout := pingSettings(cfg.PingInterval)
 	st, err := station.New(station.Config{
@@ -87,42 +82,26 @@ func (sim *v201Simulator) buildStation() (*station.Station, error) {
 	return st, nil
 }
 
-func (sim *v201Simulator) st() *station.Station { return sim.stationPtr.Load() }
+func (sim *v201Simulator) st() *station.Station { return sim.client }
 
-// Connect mirrors v16Simulator.Connect — see its doc comment for why every
-// Connect runs a freshly built station.Station.
+// Connect mirrors v16Simulator.Connect.
 func (sim *v201Simulator) Connect(ctx context.Context) error {
-	newStation, err := sim.buildStation()
-	if err != nil {
-		return err
-	}
-	sim.mu.Lock()
-	sim.runCtx = ctx
-	sim.mu.Unlock()
-	if old := sim.stationPtr.Swap(newStation); old != nil {
-		old.Stop()
-	}
-	go func() { _ = newStation.Run(ctx) }()
+	sim.client.Stop()
+	sim.client.Reset()
+	go func() { _ = sim.client.Run(ctx) }()
 	return nil
 }
 
-func (sim *v201Simulator) Disconnect() { sim.st().Stop() }
+func (sim *v201Simulator) Disconnect() { sim.client.Stop() }
 
-func (sim *v201Simulator) State() station.ConnectionState { return sim.st().State() }
+func (sim *v201Simulator) State() station.ConnectionState { return sim.client.State() }
 
-// rotateBasicAuthPassword mirrors v16Simulator.rotateBasicAuthPassword —
-// see its doc comment.
+// rotateBasicAuthPassword mirrors v16Simulator.rotateBasicAuthPassword.
 func (sim *v201Simulator) rotateBasicAuthPassword(newPassword string) {
-	sim.mu.Lock()
-	sim.cfg.BasicAuthPass = newPassword
-	ctx := sim.runCtx
-	sim.mu.Unlock()
-	if ctx == nil {
-		return
+	if sim.cfg.BasicAuthUser != "" {
+		sim.client.SetBasicAuth(&station.BasicCredentials{Username: sim.cfg.BasicAuthUser, Password: newPassword})
 	}
-	if err := sim.Connect(ctx); err != nil {
-		sim.emitMessage(EventMessageReceived, "SetVariables", "error", map[string]string{"error": "failed to rebuild connection: " + err.Error()})
-	}
+	sim.client.Reconnect()
 }
 
 func (sim *v201Simulator) handleRequestStart(_ context.Context, req v201.RequestStartTransactionRequest) (v201.RequestStartTransactionConfirmation, error) {
@@ -183,8 +162,7 @@ func (sim *v201Simulator) UnregisterDataTransferResponse(vendorID, messageID str
 // handleSetVariables stores every component/variable pair as-is (see
 // variableKey). Component "SecurityCtrlr" / Variable "BasicAuthPassword" is
 // 2.0.1/2.1's equivalent of 1.6's AuthorizationKey and triggers the same
-// credential rotation — spawned in its own goroutine so this handler's own
-// response isn't held up by the disconnect/reconnect it causes.
+// credential rotation.
 func (sim *v201Simulator) handleSetVariables(_ context.Context, req v201.SetVariablesRequest) (v201.SetVariablesConfirmation, error) {
 	sim.emitRemoteCommand("SetVariables", req)
 	results := make([]v201.SetVariablesConfirmationSetVariableResult, 0, len(req.SetVariableData))
@@ -198,7 +176,7 @@ func (sim *v201Simulator) handleSetVariables(_ context.Context, req v201.SetVari
 		}
 		sim.configStore.set(variableKey(item.Component.Name, componentInstance, item.Variable.Name, variableInstance), item.AttributeValue)
 		if item.Component.Name == "SecurityCtrlr" && item.Variable.Name == "BasicAuthPassword" {
-			go sim.rotateBasicAuthPassword(item.AttributeValue)
+			sim.rotateBasicAuthPassword(item.AttributeValue)
 		}
 		results = append(results, v201.SetVariablesConfirmationSetVariableResult{
 			AttributeStatus: v201.SetVariablesConfirmationSetVariableStatusEnumAccepted,
@@ -408,11 +386,9 @@ func stopReason201(reason string) *v201.TransactionEventRequestReasonEnum {
 	return &value
 }
 
-// SetPingInterval records the new period on sim.cfg so the next
-// buildStation picks it up; see the Simulator interface for why the live
-// connection is left alone.
+// SetPingInterval applies from the next connection; see the Simulator
+// interface for why the live one is left alone.
 func (sim *v201Simulator) SetPingInterval(seconds int) {
-	sim.mu.Lock()
-	sim.cfg.PingInterval = seconds
-	sim.mu.Unlock()
+	// pingSettings only produces combinations SetKeepalive accepts.
+	_ = sim.client.SetKeepalive(pingSettings(seconds))
 }

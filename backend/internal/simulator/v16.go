@@ -3,8 +3,6 @@ package simulator
 import (
 	"context"
 	"strconv"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/seanlee0923/ocpp/protocol"
@@ -17,37 +15,27 @@ type v16Simulator struct {
 	dataTransferMatcher
 	configStore configStore
 
-	// mu protects cfg and runCtx, both mutated only by a credential
-	// rotation (see rotateBasicAuthPassword). stationPtr is separate and
-	// lock-free (atomic.Pointer) since every SendXxx/handleXxx method reads
-	// it on the hot path and a rotation must be able to swap it without
-	// blocking them.
-	mu         sync.Mutex
-	cfg        StationConfig
-	runCtx     context.Context
-	stationPtr atomic.Pointer[station.Station]
+	// cfg is as the station was created; the password and ping interval can
+	// change afterwards, which client tracks itself.
+	cfg    StationConfig
+	client *station.Station
 }
 
 func newV16Simulator(cfg StationConfig) (Simulator, error) {
 	sim := &v16Simulator{eventBus: newEventBus(), dataTransferMatcher: newDataTransferMatcher(), configStore: newConfigStore(), cfg: cfg}
-	st, err := sim.buildStation()
+	client, err := sim.buildStation()
 	if err != nil {
 		return nil, err
 	}
-	sim.stationPtr.Store(st)
+	sim.client = client
 	return sim, nil
 }
 
-// buildStation creates a fresh station.Station from sim.cfg and registers
-// every inbound handler on it. It's used both at construction and by
-// rotateBasicAuthPassword — station.Config (including BasicAuth) is
-// immutable once built, so rotating credentials means building a whole new
-// instance, and both paths must register the exact same handler set or a
-// rotation would silently lose handlers.
+// buildStation creates the simulator's station.Station and registers every
+// inbound handler on it. It is built once: reconnecting, a new password and a
+// new ping interval are all applied to the same instance.
 func (sim *v16Simulator) buildStation() (*station.Station, error) {
-	sim.mu.Lock()
 	cfg := sim.cfg
-	sim.mu.Unlock()
 
 	pingInterval, pongTimeout := pingSettings(cfg.PingInterval)
 	st, err := station.New(station.Config{
@@ -83,50 +71,30 @@ func (sim *v16Simulator) buildStation() (*station.Station, error) {
 	return st, nil
 }
 
-func (sim *v16Simulator) st() *station.Station { return sim.stationPtr.Load() }
+func (sim *v16Simulator) st() *station.Station { return sim.client }
 
-// Connect always runs a freshly built station.Station rather than reusing
-// the current one: station.Stop() is permanent (it closes an internal
-// channel behind a sync.Once), so a Station that has been stopped by
-// Disconnect returns ErrStopped from Run without ever dialing. Swapping in
-// a new instance also means a second Connect without an intervening
-// Disconnect can't leave two Run loops racing over the same identity.
+// Connect starts the station's connect loop, restarting it if it is already
+// running. Stop holds until Reset, so a Disconnect that follows immediately is
+// never overtaken by the new loop.
 func (sim *v16Simulator) Connect(ctx context.Context) error {
-	newStation, err := sim.buildStation()
-	if err != nil {
-		return err
-	}
-	sim.mu.Lock()
-	sim.runCtx = ctx
-	sim.mu.Unlock()
-	if old := sim.stationPtr.Swap(newStation); old != nil {
-		old.Stop()
-	}
-	go func() { _ = newStation.Run(ctx) }()
+	sim.client.Stop()
+	sim.client.Reset()
+	go func() { _ = sim.client.Run(ctx) }()
 	return nil
 }
 
-func (sim *v16Simulator) Disconnect() { sim.st().Stop() }
+func (sim *v16Simulator) Disconnect() { sim.client.Stop() }
 
-func (sim *v16Simulator) State() station.ConnectionState { return sim.st().State() }
+func (sim *v16Simulator) State() station.ConnectionState { return sim.client.State() }
 
 // rotateBasicAuthPassword implements the AuthorizationKey side effect a real
-// charge point has: build a new station.Station with the updated password,
-// swap it in, stop the old one, and reconnect using the context Connect was
-// originally called with. Runs in its own goroutine (see
-// handleChangeConfiguration) so the CALLRESULT for the triggering
-// ChangeConfiguration isn't held up by a disconnect/reconnect cycle.
+// charge point has: reconnect using the new password. Reconnect sends the
+// response to the CALL that carried it before disconnecting.
 func (sim *v16Simulator) rotateBasicAuthPassword(newPassword string) {
-	sim.mu.Lock()
-	sim.cfg.BasicAuthPass = newPassword
-	ctx := sim.runCtx
-	sim.mu.Unlock()
-	if ctx == nil {
-		return // never connected yet; the new password takes effect whenever Connect() first runs
+	if sim.cfg.BasicAuthUser != "" {
+		sim.client.SetBasicAuth(&station.BasicCredentials{Username: sim.cfg.BasicAuthUser, Password: newPassword})
 	}
-	if err := sim.Connect(ctx); err != nil {
-		sim.emitMessage(EventMessageReceived, "ChangeConfiguration", "error", map[string]string{"error": "failed to rebuild connection: " + err.Error()})
-	}
+	sim.client.Reconnect()
 }
 
 // handleRemoteStart, handleRemoteStop, and handleReset always answer
@@ -198,13 +166,12 @@ func (sim *v16Simulator) UnregisterDataTransferResponse(vendorID, messageID stri
 
 // handleChangeConfiguration stores every key as-is. AuthorizationKey
 // specifically also triggers a credential rotation (see
-// rotateBasicAuthPassword) — spawned in its own goroutine so this handler's
-// own Accepted response isn't held up by the disconnect/reconnect it causes.
+// rotateBasicAuthPassword).
 func (sim *v16Simulator) handleChangeConfiguration(_ context.Context, req v16.ChangeConfigurationRequest) (v16.ChangeConfigurationConfirmation, error) {
 	sim.emitRemoteCommand("ChangeConfiguration", req)
 	sim.configStore.set(req.Key, req.Value)
 	if req.Key == "AuthorizationKey" {
-		go sim.rotateBasicAuthPassword(req.Value)
+		sim.rotateBasicAuthPassword(req.Value)
 	}
 	return v16.ChangeConfigurationConfirmation{Status: v16.ChangeConfigurationConfirmationStatusAccepted}, nil
 }
@@ -394,11 +361,9 @@ func stopReason16(reason string) *v16.StopTransactionRequestReason {
 	return &value
 }
 
-// SetPingInterval records the new period on sim.cfg so the next
-// buildStation picks it up; see the Simulator interface for why the live
-// connection is left alone.
+// SetPingInterval applies from the next connection; see the Simulator
+// interface for why the live one is left alone.
 func (sim *v16Simulator) SetPingInterval(seconds int) {
-	sim.mu.Lock()
-	sim.cfg.PingInterval = seconds
-	sim.mu.Unlock()
+	// pingSettings only produces combinations SetKeepalive accepts.
+	_ = sim.client.SetKeepalive(pingSettings(seconds))
 }

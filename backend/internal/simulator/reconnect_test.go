@@ -61,10 +61,8 @@ func TestAutomaticHeartbeat(t *testing.T) {
 	}
 }
 
-// TestReconnectAfterDisconnect guards the fix for a reconnect that silently
-// never dialed: station.Stop() is permanent, so reusing the same
-// station.Station after Disconnect made Run return ErrStopped immediately
-// and the CSMS never saw a second upgrade request.
+// TestReconnectAfterDisconnect guards against a reconnect that silently never
+// dials: a stopped station.Station returns ErrStopped from Run until Reset.
 func TestReconnectAfterDisconnect(t *testing.T) {
 	sessions := make(chan struct{}, 4)
 	upgrader := websocket.Upgrader{Subprotocols: []string{"ocpp1.6"}}
