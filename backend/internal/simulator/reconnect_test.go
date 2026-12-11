@@ -174,8 +174,15 @@ func TestWebSocketPingIsSent(t *testing.T) {
 // station.New rejects a PongTimeout at or below PingInterval, so a bad ratio
 // here would surface as every station failing to build.
 func TestPingSettingsSatisfiesStationInvariant(t *testing.T) {
-	if interval, timeout := pingSettings(0); interval != 0 || timeout != 0 {
-		t.Fatalf("pingSettings(0) = %v, %v, want 0, 0 (disabled)", interval, timeout)
+	// Off has to be negative: to station, zero means its default keepalive.
+	if interval, timeout := pingSettings(0); interval >= 0 || timeout >= 0 {
+		t.Fatalf("pingSettings(0) = %v, %v, want both negative (disabled)", interval, timeout)
+	}
+	if _, err := station.New(station.Config{
+		URL: "ws://example.invalid", Identity: "X", Version: protocol.OCPP16,
+		PingInterval: -1, PongTimeout: -1,
+	}); err != nil {
+		t.Errorf("station.New rejected disabled keepalive: %v", err)
 	}
 	for _, seconds := range []int{1, 30, 45, 3600} {
 		interval, timeout := pingSettings(seconds)

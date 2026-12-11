@@ -64,7 +64,8 @@ func disconnectEvent(err error) Event {
 // pongs before the link is declared dead.
 func pingSettings(seconds int) (pingInterval, pongTimeout time.Duration) {
 	if seconds <= 0 {
-		return 0, 0
+		// Negative disables; zero would mean station's default keepalive.
+		return -1, -1
 	}
 	interval := time.Duration(seconds) * time.Second
 	return interval, 3 * interval
