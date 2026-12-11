@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/seanlee0923/ocpp/station"
@@ -44,15 +45,18 @@ type StationConfig struct {
 // cause to OnDisconnect and it used to be discarded, which left the event
 // log unable to distinguish our own PongTimeout from an i/o timeout from a
 // CSMS-initiated close — the one detail needed to tell whose side a
-// recurring disconnect is on. A nil error is a clean, operator-requested
-// stop and carries no reason.
+// recurring disconnect is on. A stop the operator asked for carries no
+// reason, and a deliberate reconnect carries one without being an error.
 func disconnectEvent(err error) Event {
 	event := Event{Type: EventDisconnected}
-	if err != nil {
+	if err == nil || errors.Is(err, station.ErrStopped) || errors.Is(err, context.Canceled) {
+		return event
+	}
+	if !errors.Is(err, station.ErrReconnectRequested) {
 		event.Direction = "error"
-		if payload, marshalErr := json.Marshal(map[string]string{"error": err.Error()}); marshalErr == nil {
-			event.Payload = string(payload)
-		}
+	}
+	if payload, marshalErr := json.Marshal(map[string]string{"error": err.Error()}); marshalErr == nil {
+		event.Payload = string(payload)
 	}
 	return event
 }

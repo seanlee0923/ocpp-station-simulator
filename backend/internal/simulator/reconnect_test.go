@@ -1,7 +1,9 @@
 package simulator
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -199,6 +201,27 @@ func TestPingSettingsSatisfiesStationInvariant(t *testing.T) {
 			PingInterval: interval, PongTimeout: timeout,
 		}); err != nil {
 			t.Errorf("station.New rejected pingSettings(%d): %v", seconds, err)
+		}
+	}
+}
+
+// Ending the connection on purpose is not an error in the event log; losing it
+// is.
+func TestDisconnectEventMarksOnlyFailuresAsErrors(t *testing.T) {
+	for name, test := range map[string]struct {
+		cause   error
+		isError bool
+		reason  bool
+	}{
+		"stopped":       {station.ErrStopped, false, false},
+		"canceled":      {context.Canceled, false, false},
+		"reconnecting":  {station.ErrReconnectRequested, false, true},
+		"pong timeout":  {station.ErrPongTimeout, true, true},
+		"network error": {errors.New("connection reset"), true, true},
+	} {
+		event := disconnectEvent(test.cause)
+		if (event.Direction == "error") != test.isError || (event.Payload != "") != test.reason {
+			t.Errorf("%s: direction %q, payload %q", name, event.Direction, event.Payload)
 		}
 	}
 }
