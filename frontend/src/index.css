@@ -327,6 +327,7 @@ input, select {
   word-break: break-all;
 }
 .event-remote_command_received { color: var(--warn); }
+.event-connect_failed .event-type { color: var(--danger); }
 .event-message_sent .event-type { color: var(--accent); }
 
 /* --- toasts --- */

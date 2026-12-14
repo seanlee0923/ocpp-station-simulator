@@ -12,6 +12,7 @@ const TYPE_LABEL: Record<string, string> = {
   disconnect_requested: '연결 해제 요청',
   connected: '연결됨',
   disconnected: '연결 끊김',
+  connect_failed: '연결 실패',
   message_sent: '송신',
   message_received: '수신',
   remote_command_received: 'CSMS 원격 명령',

@@ -47,7 +47,8 @@ func (sim *v16Simulator) buildStation() (*station.Station, error) {
 		PingInterval:    pingInterval,
 		PongTimeout:     pongTimeout,
 		ReconnectPolicy: &station.ReconnectPolicy{InitialDelay: time.Second, MaxDelay: 30 * time.Second, Multiplier: 2},
-		OnConnect:       func(*station.Station) { sim.emit(Event{Type: EventConnected}) },
+		OnConnect:       func(*station.Station) { sim.emitConnected() },
+		OnConnectError:  func(_ *station.Station, err error) { sim.emitConnectFailure(err) },
 		OnDisconnect:    func(_ *station.Station, err error) { sim.emit(disconnectEvent(err)) },
 	})
 	if err != nil {
@@ -79,6 +80,7 @@ func (sim *v16Simulator) st() *station.Station { return sim.client }
 func (sim *v16Simulator) Connect(ctx context.Context) error {
 	sim.client.Stop()
 	sim.client.Reset()
+	sim.forgetConnectFailure()
 	go func() { _ = sim.client.Run(ctx) }()
 	return nil
 }

@@ -8,6 +8,9 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/seanlee0923/ocpp/station"
@@ -82,6 +85,7 @@ type EventType string
 const (
 	EventConnected           EventType = "connected"
 	EventDisconnected        EventType = "disconnected"
+	EventConnectFailed       EventType = "connect_failed"
 	EventMessageSent         EventType = "message_sent"
 	EventMessageReceived     EventType = "message_received"
 	EventRemoteCommandCalled EventType = "remote_command_received"
@@ -105,12 +109,32 @@ type Event struct {
 // must not be able to stall the OCPP read/write loop it's observing.
 type eventBus struct {
 	events chan Event
+	// failure is the connect failure last reported. The station retries
+	// with a delay of at most 30s, so reporting each attempt would fill the
+	// event log while nothing changes.
+	failure *lastFailure
+}
+
+type lastFailure struct {
+	mu    sync.Mutex
+	cause string
+}
+
+// changed records cause and reports whether it differs from the last one.
+func (f *lastFailure) changed(cause string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.cause == cause {
+		return false
+	}
+	f.cause = cause
+	return true
 }
 
 const eventBufferSize = 256
 
 func newEventBus() eventBus {
-	return eventBus{events: make(chan Event, eventBufferSize)}
+	return eventBus{events: make(chan Event, eventBufferSize), failure: &lastFailure{}}
 }
 
 func (b *eventBus) Events() <-chan Event { return b.events }
@@ -125,6 +149,59 @@ func (b *eventBus) emit(event Event) {
 		// Consumer (WS hub / DB writer) is behind; drop rather than block
 		// the OCPP connection that produced this event.
 	}
+}
+
+// forgetConnectFailure makes the next failure be reported even if it is the
+// same as the last one.
+func (b *eventBus) forgetConnectFailure() { b.failure.changed("") }
+
+func (b *eventBus) emitConnected() {
+	b.forgetConnectFailure()
+	b.emit(Event{Type: EventConnected})
+}
+
+func (b *eventBus) emitConnectFailure(err error) {
+	status, reason := connectFailureReason(err)
+	// Not the error text: a network error names a new local port every time.
+	if !b.failure.changed(fmt.Sprintf("%d %s", status, reason)) {
+		return
+	}
+	details := map[string]any{"reason": reason, "error": err.Error()}
+	if status != 0 {
+		details["statusCode"] = status
+	}
+	event := Event{Type: EventConnectFailed, Direction: "error"}
+	if payload, marshalErr := json.Marshal(details); marshalErr == nil {
+		event.Payload = string(payload)
+	}
+	b.emit(event)
+}
+
+// connectFailureReason says in the operator's terms why connecting failed,
+// with the HTTP status if the CSMS answered with one.
+func connectFailureReason(err error) (status int, reason string) {
+	var refused *station.HandshakeError
+	if errors.As(err, &refused) {
+		switch refused.StatusCode {
+		case http.StatusUnauthorized:
+			return refused.StatusCode, "인증 실패: Basic Auth 사용자와 비밀번호를 확인하세요"
+		case http.StatusForbidden:
+			return refused.StatusCode, "CSMS가 접속을 거부했습니다"
+		case http.StatusNotFound:
+			return refused.StatusCode, "주소를 찾을 수 없습니다: CSMS URL과 충전기 ID를 확인하세요"
+		case http.StatusConflict:
+			return refused.StatusCode, "같은 ID의 충전기가 이미 접속해 있습니다"
+		case http.StatusTooManyRequests:
+			return refused.StatusCode, "접속 시도가 너무 잦아 CSMS가 제한했습니다"
+		default:
+			return refused.StatusCode, "CSMS가 WebSocket 접속을 받지 않았습니다"
+		}
+	}
+	var unverified *tls.CertificateVerificationError
+	if errors.As(err, &unverified) {
+		return 0, "CSMS의 TLS 인증서를 검증할 수 없습니다"
+	}
+	return 0, "CSMS에 연결할 수 없습니다"
 }
 
 func (b *eventBus) emitMessage(eventType EventType, action, direction string, payload any) {
