@@ -45,8 +45,10 @@ export function CreateStationModal({ onCreate, onClose }: Props) {
   }
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal" onClick={(event) => event.stopPropagation()}>
+    // Clicking the backdrop does not close the form: a text selection dragged
+    // out of a field ends as a click there, and everything typed would be lost.
+    <div className="modal-backdrop">
+      <div className="modal">
         <h2>가상 충전소 생성</h2>
         <form onSubmit={submit} className="form">
           <label>
